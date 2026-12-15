@@ -51,6 +51,9 @@ public final class GetInfoWindowController: NSWindowController {
 
     private var mainStack: NSStackView!
 
+    /// 情報ウインドウの幅（Snow Leopard の情報ウインドウに合わせた値）
+    private static let panelWidth: CGFloat = 290
+
     public init(fileItem: FileItem) {
         self.fileItem = fileItem
         let panel = NSPanel(
@@ -224,8 +227,21 @@ public final class GetInfoWindowController: NSWindowController {
         mainStack.spacing = 10
         mainStack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         mainStack.translatesAutoresizingMaskIntoConstraints = false
-        headerStack.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-        swatchRow.widthAnchor.constraint(lessThanOrEqualTo: mainStack.widthAnchor).isActive = true
+        // 以前は中身の最小サイズ（fittingSize）まで縮んでしまい、ラベル色の丸や
+        // 「場所」のパスが右端で切れていた。Snow Leopard の情報ウインドウに近い
+        // 固定幅にして、各セクションを内側の幅いっぱいに広げる。
+        mainStack.widthAnchor.constraint(equalToConstant: Self.panelWidth).isActive = true
+        let innerWidth = Self.panelWidth - 32 // edgeInsets の左右 16pt ずつ
+        for view in mainStack.arrangedSubviews where view !== swatchRow {
+            view.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        }
+        swatchRow.widthAnchor.constraint(lessThanOrEqualToConstant: innerWidth).isActive = true
+        // 値の行も幅いっぱいにして、長すぎる値は途中を「…」で省略させる
+        for content in [generalContentView, moreInfoContentView] {
+            for row in content.arrangedSubviews {
+                row.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+            }
+        }
 
         // Plain (non-package) folders don't have a single "opens with"
         // application the way files and app bundles do — matches real
@@ -273,6 +289,8 @@ public final class GetInfoWindowController: NSWindowController {
 
         value.font = NSFont.systemFont(ofSize: 11)
         value.lineBreakMode = .byTruncatingMiddle
+        // 行の幅に収まらないときは値の側を縮めて省略表示にする
+        value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let row = NSStackView(views: [labelField, value])
         row.orientation = .horizontal
