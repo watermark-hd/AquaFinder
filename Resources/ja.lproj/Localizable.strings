@@ -148,3 +148,29 @@
 "Stop" = "中止";
 "%d of %d items" = "%d / %d個の項目";
 /* "1 item" is shared with the status bar's existing key above. */
+
+/* Snow Leopard 準拠のショートカット追加分 */
+"Make Alias" = "エイリアスを作成";
+"Show Original" = "オリジナルを表示";
+"Eject" = "取り出す";
+"Find" = "検索";
+"Close All" = "すべてを閉じる";
+"%@ alias" = "%@ のエイリアス";
+"as Icons" = "アイコン";
+"as List" = "リスト";
+"as Columns" = "カラム";
+"Back" = "戻る";
+"Forward" = "進む";
+"Home" = "ホーム";
+"Desktop" = "デスクトップ";
+"Documents" = "書類";
+"Downloads" = "ダウンロード";
+"Applications" = "アプリケーション";
+"Utilities" = "ユーティリティ";
+"Go to Folder…" = "フォルダへ移動…";
+"Go to the folder:" = "フォルダの場所を入力:";
+"The folder can’t be found." = "フォルダが見つかりません。";
+"Window" = "ウインドウ";
+"Minimize" = "しまう";
+"Zoom" = "拡大/縮小";
+"Bring All to Front" = "すべてを手前に移動";

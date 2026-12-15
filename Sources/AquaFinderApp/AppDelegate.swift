@@ -50,6 +50,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppWindowOpening {
         controller.showWindow(nil)
     }
 
+    /// ファイル ▸ すべてを閉じる（⌘⌥W）
+    @objc private func closeAllWindows(_ sender: Any?) {
+        for controller in mainWindowControllers {
+            controller.window?.performClose(nil)
+        }
+    }
+
+    /// ウインドウメニュー: しまう（⌘M）/ 拡大・縮小 / すべてを手前に移動
+    private func makeWindowMenu() -> NSMenu {
+        let menu = NSMenu(title: NSLocalizedString("Window", comment: "メニューバー: Window"))
+        menu.addItem(withTitle: NSLocalizedString("Minimize", comment: "Windowメニュー: しまう"),
+                     action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        menu.addItem(withTitle: NSLocalizedString("Zoom", comment: "Windowメニュー: 拡大/縮小"),
+                     action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: NSLocalizedString("Bring All to Front", comment: "Windowメニュー: すべてを手前に移動"),
+                     action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        return menu
+    }
+
     @objc private func newWindow(_ sender: Any?) {
         openNewWindow(rootURL: FileManager.default.homeDirectoryForCurrentUser)
     }
@@ -96,7 +116,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppWindowOpening {
         mainMenu.addItem(goMenuItem)
         goMenuItem.submenu = makeGoMenu()
 
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = makeWindowMenu()
+        windowMenuItem.submenu = windowMenu
+
         NSApp.mainMenu = mainMenu
+        // 開いているウインドウの一覧を AppKit が自動でこのメニューに追加する
+        NSApp.windowsMenu = windowMenu
     }
 
     private func makeFileMenu() -> NSMenu {
@@ -142,6 +169,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppWindowOpening {
             action: #selector(MainWindowController.duplicateSelection(_:)), keyEquivalent: "d"
         )
         addItem(
+            NSLocalizedString("Make Alias", comment: "Fileメニュー: エイリアスを作成"),
+            action: #selector(MainWindowController.makeAliasOfSelection(_:)), keyEquivalent: "l"
+        )
+        addItem(
+            NSLocalizedString("Show Original", comment: "Fileメニュー: オリジナルを表示"),
+            action: #selector(MainWindowController.showOriginalOfSelection(_:)), keyEquivalent: "r"
+        )
+        addItem(
             NSLocalizedString("Rename", comment: "Fileメニュー: 名称変更"),
             action: #selector(MainWindowController.renameSelection(_:)), keyEquivalent: "\r", modifiers: []
         )
@@ -166,12 +201,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppWindowOpening {
             action: #selector(MainWindowController.emptyTrash(_:)), keyEquivalent: "\u{8}", modifiers: [.command, .shift]
         )
         menu.addItem(.separator())
+        addItem(
+            NSLocalizedString("Eject", comment: "Fileメニュー: 取り出す"),
+            action: #selector(MainWindowController.ejectVolume(_:)), keyEquivalent: "e"
+        )
+        menu.addItem(.separator())
+        addItem(
+            NSLocalizedString("Find", comment: "Fileメニュー: 検索"),
+            action: #selector(MainWindowController.focusSearchField(_:)), keyEquivalent: "f"
+        )
+        menu.addItem(.separator())
         // NSWindow 自身が performClose(_:) を実装しているため、レスポンダ
         // チェーン経由で自動的に見つかる。
         addItem(
             NSLocalizedString("Close Window", comment: "Fileメニュー: ウィンドウを閉じる"),
             action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"
         )
+        // ⌥を押している間だけ「すべてを閉じる」（⌘⌥W）に切り替わる代替項目
+        let closeAllItem = NSMenuItem(
+            title: NSLocalizedString("Close All", comment: "Fileメニュー: すべてを閉じる（⌥押下時）"),
+            action: #selector(closeAllWindows(_:)), keyEquivalent: "w"
+        )
+        closeAllItem.keyEquivalentModifierMask = [.command, .option]
+        closeAllItem.isAlternate = true
+        closeAllItem.target = self
+        menu.addItem(closeAllItem)
         return menu
     }
 
@@ -179,6 +233,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppWindowOpening {
     /// its own clickable column headers, independently of this menu.
     private func makeViewMenu() -> NSMenu {
         let menu = NSMenu(title: NSLocalizedString("View", comment: "メニューバー: View"))
+        // ⌘1〜⌘3 で表示切り替え。tag は ViewMode の rawValue（0=アイコン, 1=リスト, 2=カラム）
+        let viewModes: [(String, String)] = [
+            (NSLocalizedString("as Icons", comment: "Viewメニュー: アイコン表示"), "1"),
+            (NSLocalizedString("as List", comment: "Viewメニュー: リスト表示"), "2"),
+            (NSLocalizedString("as Columns", comment: "Viewメニュー: カラム表示"), "3"),
+        ]
+        for (index, (title, key)) in viewModes.enumerated() {
+            let item = NSMenuItem(
+                title: title, action: #selector(MainWindowController.setViewModeFromMenu(_:)), keyEquivalent: key
+            )
+            item.tag = index
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
         let arrangeMenu = NSMenu()
         for field in FileSortField.allCases {
             let item = NSMenuItem(
@@ -199,6 +267,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppWindowOpening {
 
     private func makeGoMenu() -> NSMenu {
         let menu = NSMenu(title: NSLocalizedString("Go", comment: "メニューバー: Go"))
+        menu.addItem(withTitle: NSLocalizedString("Back", comment: "Goメニュー: 戻る"),
+                     action: #selector(MainWindowController.navigateBack(_:)), keyEquivalent: "[")
+        menu.addItem(withTitle: NSLocalizedString("Forward", comment: "Goメニュー: 進む"),
+                     action: #selector(MainWindowController.navigateForward(_:)), keyEquivalent: "]")
         let upArrow = String(UnicodeScalar(NSUpArrowFunctionKey)!)
         let item = NSMenuItem(
             title: NSLocalizedString("Enclosing Folder", comment: "Goメニュー: 上の階層のフォルダへ"),
@@ -208,6 +280,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppWindowOpening {
         item.keyEquivalentModifierMask = [.command]
         menu.addItem(item)
         menu.addItem(.separator())
+
+        // Snow Leopard の移動メニューと同じ場所・同じキー
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let places: [(String, URL?, String, NSEvent.ModifierFlags)] = [
+            (NSLocalizedString("Home", comment: "Goメニュー: ホーム"), home, "h", [.command, .shift]),
+            (NSLocalizedString("Desktop", comment: "Goメニュー: デスクトップ"),
+             fm.urls(for: .desktopDirectory, in: .userDomainMask).first, "d", [.command, .shift]),
+            (NSLocalizedString("Documents", comment: "Goメニュー: 書類"),
+             fm.urls(for: .documentDirectory, in: .userDomainMask).first, "o", [.command, .shift]),
+            (NSLocalizedString("Downloads", comment: "Goメニュー: ダウンロード"),
+             fm.urls(for: .downloadsDirectory, in: .userDomainMask).first, "l", [.command, .option]),
+            (NSLocalizedString("Applications", comment: "Goメニュー: アプリケーション"),
+             URL(fileURLWithPath: "/Applications"), "a", [.command, .shift]),
+            (NSLocalizedString("Utilities", comment: "Goメニュー: ユーティリティ"),
+             URL(fileURLWithPath: "/Applications/Utilities"), "u", [.command, .shift]),
+        ]
+        for (title, url, key, modifiers) in places {
+            guard let url else { continue }
+            let placeItem = NSMenuItem(
+                title: title, action: #selector(MainWindowController.goToPlace(_:)), keyEquivalent: key
+            )
+            placeItem.keyEquivalentModifierMask = modifiers
+            placeItem.representedObject = url
+            menu.addItem(placeItem)
+        }
+        menu.addItem(.separator())
+        let goToFolderItem = NSMenuItem(
+            title: NSLocalizedString("Go to Folder…", comment: "Goメニュー: フォルダへ移動"),
+            action: #selector(MainWindowController.goToFolder(_:)), keyEquivalent: "g"
+        )
+        goToFolderItem.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(goToFolderItem)
         let connectItem = NSMenuItem(
             title: NSLocalizedString("Connect to Server…", comment: "Goメニュー: サーバへ接続"),
             action: #selector(MainWindowController.connectToServer(_:)), keyEquivalent: "k"

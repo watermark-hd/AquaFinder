@@ -770,6 +770,15 @@ public final class MainWindowController: NSWindowController {
             // press as "modified" and skipped this handler entirely.
             // Only real modifier keys should disqualify a match.
             let realModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+
+            // ⌘↓ = 開く（Snow Leopard Finder と同じ）。メニュー項目は1つのキーしか
+            // 持てず ⌘O が使っているので、ここで拾う。名前の編集中は横取りしない。
+            if event.keyCode == 125, event.modifierFlags.intersection(realModifiers) == .command,
+               event.window === self.window,
+               !(self.window?.firstResponder is NSText) {
+                return self.handleCommandDownArrow() ? nil : event
+            }
+
             guard event.modifierFlags.intersection(realModifiers).isEmpty else { return event }
 
             if event.keyCode == 49 { // space
@@ -1274,6 +1283,7 @@ public protocol AppWindowOpening: AnyObject {
 
 extension MainWindowController: NSMenuItemValidation {
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if let result = validateShortcutMenuItem(menuItem) { return result }
         switch menuItem.action {
         case #selector(duplicateSelection(_:)), #selector(moveSelectionToTrash(_:)),
              #selector(renameSelection(_:)), #selector(showInfoForSelection(_:)):
@@ -1291,6 +1301,193 @@ extension MainWindowController: NSMenuItemValidation {
             return true
         default:
             return true
+        }
+    }
+}
+
+// MARK: - Snow Leopard 準拠のキーボードショートカット用アクション
+// AppDelegate のメニュー項目から #selector で呼ぶため public。
+// 既存の private な navigate/goBack 等はこのファイル内の拡張なので呼べる。
+
+extension MainWindowController {
+    /// 表示 ▸ アイコン/リスト/カラム（⌘1〜⌘3）。tag に ViewMode の rawValue を入れておく。
+    @objc public func setViewModeFromMenu(_ sender: NSMenuItem) {
+        guard let mode = ViewMode(rawValue: sender.tag), mode != currentViewMode else { return }
+        viewModeControl.setSelected(true, forSegment: mode.rawValue)
+        currentViewMode = mode
+        ViewModePreferenceStore.saveViewMode(mode)
+        showActiveViewController()
+    }
+
+    /// 移動 ▸ 戻る（⌘[）
+    @objc public func navigateBack(_ sender: Any?) { goBack() }
+
+    /// 移動 ▸ 進む（⌘]）
+    @objc public func navigateForward(_ sender: Any?) { goForward() }
+
+    /// 移動 ▸ ホーム/デスクトップ/書類/ダウンロード/アプリケーション/ユーティリティ。
+    /// どこへ行くかはメニュー項目の representedObject（URL）で受け取る。
+    @objc public func goToPlace(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        navigate(to: url, pushHistory: true)
+    }
+
+    /// ファイル ▸ 検索（⌘F）— ツールバーの検索欄にフォーカスを移すだけ。
+    @objc public func focusSearchField(_ sender: Any?) {
+        window?.makeFirstResponder(searchField)
+    }
+
+    /// 移動 ▸ フォルダへ移動…（⌘⇧G）
+    @objc public func goToFolder(_ sender: Any?) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("Go to the folder:", comment: "フォルダへ移動ダイアログのタイトル")
+        let pathField = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 22))
+        pathField.placeholderString = "~/Documents"
+        alert.accessoryView = pathField
+        alert.window.initialFirstResponder = pathField
+        alert.addButton(withTitle: NSLocalizedString("Go", comment: "フォルダへ移動ダイアログ: 移動ボタン"))
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "フォルダへ移動ダイアログ: キャンセルボタン"))
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            let raw = pathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return }
+            let path = (raw as NSString).expandingTildeInPath
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
+                self.navigate(to: URL(fileURLWithPath: path), pushHistory: true)
+            } else {
+                // シートを閉じきってから次のシートを出す
+                DispatchQueue.main.async {
+                    let notFound = NSAlert()
+                    notFound.messageText = NSLocalizedString("The folder can’t be found.", comment: "フォルダへ移動: 見つからない")
+                    notFound.beginSheetModal(for: window)
+                }
+            }
+        }
+    }
+
+    /// ファイル ▸ エイリアスを作成（⌘L）— 選択項目と同じフォルダに「〜 のエイリアス」を作る。
+    @objc public func makeAliasOfSelection(_ sender: Any?) {
+        var created: [URL] = []
+        for url in activeBrowser.selectedURLs {
+            do {
+                let aliasURL = Self.uniqueAliasURL(for: url)
+                let data = try url.bookmarkData(options: .suitableForBookmarkFile, includingResourceValuesForKeys: nil, relativeTo: nil)
+                try URL.writeBookmarkData(data, to: aliasURL)
+                created.append(aliasURL)
+            } catch {
+                showFileOperationError(error)
+            }
+        }
+        guard !created.isEmpty else { return }
+        refreshAllViews()
+        registerUndo(
+            actionName: NSLocalizedString("Make Alias", comment: "取り消し操作名: エイリアスを作成"),
+            undo: { [weak self] in
+                for url in created { _ = try? FileOperations.moveToTrash(url) }
+                self?.refreshAllViews()
+            },
+            redo: { [weak self] in
+                self?.refreshAllViews()
+            }
+        )
+    }
+
+    /// 「名前 のエイリアス」、既にあれば「名前 のエイリアス 2」…と空いている名前を探す。
+    private static func uniqueAliasURL(for url: URL) -> URL {
+        let folder = url.deletingLastPathComponent()
+        let format = NSLocalizedString("%@ alias", comment: "エイリアスのファイル名（%@=元の名前）")
+        let base = String(format: format, url.lastPathComponent)
+        var candidate = folder.appendingPathComponent(base)
+        var counter = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = folder.appendingPathComponent("\(base) \(counter)")
+            counter += 1
+        }
+        return candidate
+    }
+
+    /// ファイル ▸ オリジナルを表示（⌘R）— エイリアス/シンボリックリンクの元の場所を開いて選択する。
+    @objc public func showOriginalOfSelection(_ sender: Any?) {
+        guard let url = activeBrowser.selectedURLs.first,
+              let original = try? URL(resolvingAliasFileAt: url, options: [.withoutUI, .withoutMounting]),
+              original.standardizedFileURL != url.standardizedFileURL
+        else {
+            NSSound.beep()
+            return
+        }
+        navigate(to: original.deletingLastPathComponent(), pushHistory: true)
+        // 一覧の読み込みは非同期なので、少し待ってから選択する
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.activeBrowser.selectItem(at: original)
+        }
+    }
+
+    /// ファイル ▸ 取り出す（⌘E）— 選択中のボリューム、なければ今いるフォルダのボリュームを取り出す。
+    @objc public func ejectVolume(_ sender: Any?) {
+        guard let volume = ejectTargetVolume() else {
+            NSSound.beep()
+            return
+        }
+        // 今いるフォルダが取り出す対象の中なら、先にホームへ移動する。
+        // DirectoryWatcher がフォルダを開いたままだと「使用中」で取り出せないため。
+        if currentRootURL.path.hasPrefix(volume.path) {
+            navigate(to: FileManager.default.homeDirectoryForCurrentUser, pushHistory: true)
+        }
+        // NAS の取り出しは数秒〜固まることがあるので、メインスレッドを止めない
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
+            } catch {
+                DispatchQueue.main.async { self?.showFileOperationError(error) }
+            }
+        }
+    }
+
+    /// 取り出し対象のボリューム。/Volumes/名前 の形だけを見る（ディスクに触らないので軽い）。
+    /// 起動ディスクへの /Volumes/Macintosh HD のようなシンボリックリンクは除外する。
+    private func ejectTargetVolume() -> URL? {
+        func volumeRoot(of url: URL) -> URL? {
+            let components = url.standardizedFileURL.pathComponents
+            guard components.count >= 3, components[1] == "Volumes" else { return nil }
+            let root = URL(fileURLWithPath: "/Volumes").appendingPathComponent(components[2])
+            if root.resolvingSymlinksInPath().path == "/" { return nil }
+            return root
+        }
+        if let selected = activeBrowser.selectedURLs.first, let root = volumeRoot(of: selected) {
+            return root
+        }
+        return volumeRoot(of: currentRootURL)
+    }
+
+    /// 選択項目を開く（⌘↓）。キー監視から呼ぶ。
+    func handleCommandDownArrow() -> Bool {
+        guard !activeBrowser.selectedURLs.isEmpty else { return false }
+        openSelection(nil)
+        return true
+    }
+
+    /// 新規メニュー項目の有効/無効とチェックマーク。validateMenuItem から呼ぶ。
+    /// 対象外のアクションなら nil を返す。
+    func validateShortcutMenuItem(_ menuItem: NSMenuItem) -> Bool? {
+        switch menuItem.action {
+        case #selector(setViewModeFromMenu(_:)):
+            menuItem.state = menuItem.tag == currentViewMode.rawValue ? .on : .off
+            return true
+        case #selector(navigateBack(_:)):
+            return historyIndex > 0
+        case #selector(navigateForward(_:)):
+            return historyIndex < historyStack.count - 1
+        case #selector(makeAliasOfSelection(_:)):
+            return !activeBrowser.selectedURLs.isEmpty
+        case #selector(showOriginalOfSelection(_:)):
+            return activeBrowser.selectedURLs.count == 1
+        case #selector(ejectVolume(_:)):
+            return ejectTargetVolume() != nil
+        default:
+            return nil
         }
     }
 }
