@@ -12,7 +12,7 @@ jobs:
     # dev machine, which only has the Command Line Tools and so can't run
     # `swift test` locally at all — XCTest.framework isn't part of CLT).
     # This is deliberately the only place these tests actually run.
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - uses: actions/checkout@v4
