@@ -36,6 +36,7 @@ public final class GetInfoWindowController: NSWindowController {
 
     private let openWithDisclosureButton = NSButton()
     private let openWithContentView = NSStackView()
+    private var openWithHeaderRow: NSView?
     private let openWithPopup = NSPopUpButton()
     private let changeAllButton = NSButton()
     private var openWithAppURLs: [URL] = []
@@ -51,6 +52,12 @@ public final class GetInfoWindowController: NSWindowController {
 
     private var mainStack: NSStackView!
 
+    /// 最後に読み込んだ値。まだ読み込み中なら nil
+    private var snapshot: InfoSnapshot?
+    /// 読み込みの世代番号。名前変更などで読み直したとき、古い結果を捨てるため
+    private var loadGeneration = 0
+    private var sizeCalculationStarted = false
+
     /// 情報ウインドウの幅（Snow Leopard の情報ウインドウに合わせた値）
     private static let panelWidth: CGFloat = 290
 
@@ -62,20 +69,33 @@ public final class GetInfoWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
+        // タイトルはまずディスクに触らないパス末尾で出し、読み込み後に表示名へ差し替える
         let titleFormat = NSLocalizedString("%@ Info", comment: "Get Info パネルのタイトル（%@=ファイル名）")
-        panel.title = String(format: titleFormat, fileItem.name)
+        panel.title = String(format: titleFormat, fileItem.url.lastPathComponent)
         panel.isReleasedWhenClosed = false
         super.init(window: panel)
 
         buildUI()
-        populate()
-        if fileItem.isBrowsable {
-            sizeValueField.stringValue = NSLocalizedString("Calculating…", comment: "フォルダサイズ計算中の表示")
-            sizeCalculator.calculate(fileItem.url) { [weak self] bytes in
-                self?.sizeValueField.stringValue = ByteCountFormatter.getInfo.string(fromByteCount: bytes)
+        showPlaceholders()
+        window?.setContentSize(mainStack.fittingSize)
+        reload()
+    }
+
+    /// NAS 上のファイルだと種類・日付・アクセス権・「このアプリケーションで開く」の
+    /// 候補の取得がそれぞれ数秒かかることがあり、以前はそれを全部メインスレッドで
+    /// 順番に待っていたためレインボーカーソルが10秒ほど出ていた。
+    /// ウインドウは先に出しておき、値はバックグラウンドで集めてから一度に反映する。
+    private func reload() {
+        loadGeneration += 1
+        let generation = loadGeneration
+        let url = fileItem.url
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let snapshot = InfoSnapshot.load(url)
+            DispatchQueue.main.async {
+                guard let self, self.loadGeneration == generation else { return }
+                self.apply(snapshot)
             }
         }
-        window?.setContentSize(mainStack.fittingSize)
     }
 
     required init?(coder: NSCoder) {
@@ -89,13 +109,21 @@ public final class GetInfoWindowController: NSWindowController {
     private func buildUI() {
         guard let window else { return }
 
-        iconView.image = IconCache.icon(for: fileItem.url)
+        // アイコンも NAS だと取得が遅いので、仮のアイコン → 本物の順で表示する
+        IconCache.icon(for: fileItem.url) { [weak self] image in
+            self?.iconView.image = image
+        }
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        nameField.font = NSFont.boldSystemFont(ofSize: 13)
+        // 太字(bold)だと15ptでは重く見えたので、一段細い semibold にする
+        nameField.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
         nameField.alignment = .center
         nameField.lineBreakMode = .byTruncatingMiddle
-        nameField.maximumNumberOfLines = 2
+        nameField.maximumNumberOfLines = 1
+        // 中身の幅のまま中央寄せすると、ラベル内側の余白ぶん右にずれて見えていた。
+        // ヘッダの幅いっぱいに広げて、文字そのものを中央揃えにする。
+        nameField.translatesAutoresizingMaskIntoConstraints = false
+        nameField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let headerStack = NSStackView(views: [iconView, nameField])
         headerStack.orientation = .vertical
@@ -103,6 +131,7 @@ public final class GetInfoWindowController: NSWindowController {
         headerStack.alignment = .centerX
         iconView.widthAnchor.constraint(equalToConstant: 64).isActive = true
         iconView.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        nameField.widthAnchor.constraint(equalTo: headerStack.widthAnchor).isActive = true
 
         let swatchRow = NSStackView(views: LabelColor.allCases.map { color in
             let swatch = ColorSwatchView(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
@@ -243,13 +272,12 @@ public final class GetInfoWindowController: NSWindowController {
             }
         }
 
-        // Plain (non-package) folders don't have a single "opens with"
-        // application the way files and app bundles do — matches real
-        // Finder omitting this section for ordinary folders.
-        if fileItem.isBrowsable, !fileItem.isPackage {
-            openWithHeaderRow.isHidden = true
-            openWithContentView.isHidden = true
-        }
+        // 「このアプリケーションで開く」は普通のフォルダには出さない（本物の
+        // Finder と同じ）。フォルダかどうかは読み込み後に分かるので、ここでは
+        // 隠しておいて apply(_:) で必要なら出す。
+        self.openWithHeaderRow = openWithHeaderRow
+        openWithHeaderRow.isHidden = true
+        openWithContentView.isHidden = true
 
         let contentView = NSView()
         contentView.addSubview(mainStack)
@@ -299,93 +327,106 @@ public final class GetInfoWindowController: NSWindowController {
         return row
     }
 
-    private func populate() {
-        nameField.stringValue = fileItem.name
-        nameExtField.stringValue = fileItem.name
-        kindValueField.stringValue = fileItem.kindDescription ?? (
-            fileItem.isBrowsable
+    /// 読み込みが終わるまでの仮表示（ディスクに触らない値だけ）
+    private func showPlaceholders() {
+        let loading = NSLocalizedString("Calculating…", comment: "フォルダサイズ計算中の表示")
+        nameField.stringValue = fileItem.url.lastPathComponent
+        nameExtField.stringValue = fileItem.url.lastPathComponent
+        whereValueField.stringValue = fileItem.url.deletingLastPathComponent().path
+        for field in [kindValueField, sizeValueField, createdValueField, modifiedValueField, lastOpenedValueField] {
+            field.stringValue = loading
+        }
+        for popup in [ownerPermissionPopup, groupPermissionPopup, everyonePermissionPopup] {
+            popup.isEnabled = false
+        }
+    }
+
+    /// バックグラウンドで集めた値を画面に反映する（メインスレッド）
+    private func apply(_ snapshot: InfoSnapshot) {
+        self.snapshot = snapshot
+        let titleFormat = NSLocalizedString("%@ Info", comment: "Get Info パネルのタイトル（%@=ファイル名）")
+        window?.title = String(format: titleFormat, snapshot.name)
+        nameField.stringValue = snapshot.name
+        nameExtField.stringValue = snapshot.name
+        kindValueField.stringValue = snapshot.kind ?? (
+            snapshot.isBrowsable
                 ? NSLocalizedString("Folder", comment: "Get Info パネル: 種類（フォルダ）")
                 : NSLocalizedString("Document", comment: "Get Info パネル: 種類（不明なファイル）")
         )
-        whereValueField.stringValue = fileItem.url.deletingLastPathComponent().path
 
-        if !fileItem.isBrowsable {
-            if let size = fileItem.fileSize {
-                sizeValueField.stringValue = ByteCountFormatter.getInfo.string(fromByteCount: Int64(size))
-            } else {
-                sizeValueField.stringValue = "—"
+        if snapshot.isBrowsable {
+            // フォルダの合計サイズはもともと別スレッドで計算している
+            if !sizeCalculationStarted {
+                sizeCalculationStarted = true
+                sizeCalculator.calculate(fileItem.url) { [weak self] bytes in
+                    self?.sizeValueField.stringValue = ByteCountFormatter.getInfo.string(fromByteCount: bytes)
+                }
             }
+        } else if let size = snapshot.fileSize {
+            sizeValueField.stringValue = ByteCountFormatter.getInfo.string(fromByteCount: Int64(size))
+        } else {
+            sizeValueField.stringValue = "—"
         }
 
-        let keys: Set<URLResourceKey> = [.creationDateKey, .hasHiddenExtensionKey, .contentAccessDateKey]
-        let values = try? fileItem.url.resourceValues(forKeys: keys)
-        if let created = values?.creationDate {
-            createdValueField.stringValue = DateFormatter.getInfo.string(from: created)
-        } else {
-            createdValueField.stringValue = "—"
+        func format(_ date: Date?) -> String {
+            date.map { DateFormatter.getInfo.string(from: $0) } ?? "—"
         }
-        if let modified = fileItem.modificationDate {
-            modifiedValueField.stringValue = DateFormatter.getInfo.string(from: modified)
-        } else {
-            modifiedValueField.stringValue = "—"
-        }
-        if let accessed = values?.contentAccessDate {
-            lastOpenedValueField.stringValue = DateFormatter.getInfo.string(from: accessed)
-        } else {
-            lastOpenedValueField.stringValue = "—"
-        }
-        hideExtensionCheckbox.state = (values?.hasHiddenExtension ?? false) ? .on : .off
+        createdValueField.stringValue = format(snapshot.created)
+        modifiedValueField.stringValue = format(snapshot.modified)
+        lastOpenedValueField.stringValue = format(snapshot.lastOpened)
+        hideExtensionCheckbox.state = snapshot.hidesExtension ? .on : .off
 
-        updateSwatchSelection()
-        populateOpenWith()
-        populateSharing()
+        updateSwatchSelection(snapshot.labelColor)
+        applyOpenWith(snapshot)
+        applySharing(snapshot)
+        resizeKeepingTopLeft()
     }
 
-    private func populateOpenWith() {
-        let candidates = (LSCopyApplicationURLsForURL(fileItem.url as CFURL, .all)?.takeRetainedValue() as? [URL]) ?? []
-        openWithAppURLs = candidates.sorted { lhs, rhs in
-            appDisplayName(for: lhs).localizedStandardCompare(appDisplayName(for: rhs)) == .orderedAscending
-        }
+    private func applyOpenWith(_ snapshot: InfoSnapshot) {
+        // 普通のフォルダには「このアプリケーションで開く」を出さない
+        let showsOpenWith = !(snapshot.isBrowsable && !snapshot.isPackage)
+        openWithHeaderRow?.isHidden = !showsOpenWith
+        openWithContentView.isHidden = !showsOpenWith || openWithDisclosureButton.state == .off
+        guard showsOpenWith else { return }
+
+        openWithAppURLs = snapshot.openWithApps.map(\.url)
         openWithPopup.removeAllItems()
-        for appURL in openWithAppURLs {
-            let item = NSMenuItem(title: appDisplayName(for: appURL), action: nil, keyEquivalent: "")
-            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-            icon.size = NSSize(width: 16, height: 16)
-            item.image = icon
+        for app in snapshot.openWithApps {
+            let item = NSMenuItem(title: app.name, action: nil, keyEquivalent: "")
             openWithPopup.menu?.addItem(item)
+            IconCache.icon(for: app.url) { image in
+                let icon = image.copy() as? NSImage ?? image
+                icon.size = NSSize(width: 16, height: 16)
+                item.image = icon
+            }
         }
-        if let defaultURL = NSWorkspace.shared.urlForApplication(toOpen: fileItem.url),
-           let index = openWithAppURLs.firstIndex(of: defaultURL) {
+        if let defaultURL = snapshot.defaultApp, let index = openWithAppURLs.firstIndex(of: defaultURL) {
             openWithPopup.selectItem(at: index)
         }
     }
 
-    private func appDisplayName(for url: URL) -> String {
-        (try? url.resourceValues(forKeys: [.localizedNameKey]))?.localizedName
-            ?? url.deletingPathExtension().lastPathComponent
-    }
-
-    private func populateSharing() {
-        let (ownerName, groupName, mode) = loadPermissions()
-        ownerNameField.stringValue = ownerName
-        groupNameField.stringValue = groupName
+    private func applySharing(_ snapshot: InfoSnapshot) {
+        ownerNameField.stringValue = snapshot.ownerName
+        groupNameField.stringValue = snapshot.groupName
+        let mode = snapshot.mode
         ownerPermissionPopup.selectItem(at: SimplePermission.from(bits: (mode >> 6) & 0o7).rawValue)
         groupPermissionPopup.selectItem(at: SimplePermission.from(bits: (mode >> 3) & 0o7).rawValue)
         everyonePermissionPopup.selectItem(at: SimplePermission.from(bits: mode & 0o7).rawValue)
-    }
-
-    private func loadPermissions() -> (ownerName: String, groupName: String, mode: Int) {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileItem.url.path) else {
-            return ("", "", 0)
+        for popup in [ownerPermissionPopup, groupPermissionPopup, everyonePermissionPopup] {
+            popup.isEnabled = true
         }
-        let ownerName = attrs[.ownerAccountName] as? String ?? ""
-        let groupName = attrs[.groupOwnerAccountName] as? String ?? ""
-        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
-        return (ownerName, groupName, mode)
     }
 
-    private func updateSwatchSelection() {
-        let current = fileItem.labelColor
+    /// 読み込み後にセクションの表示/非表示が変わって高さが変わるので、
+    /// ウインドウの左上を動かさずに高さだけ合わせる
+    private func resizeKeepingTopLeft() {
+        guard let window else { return }
+        let topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
+        window.setContentSize(mainStack.fittingSize)
+        window.setFrameTopLeftPoint(topLeft)
+    }
+
+    private func updateSwatchSelection(_ current: LabelColor) {
         for swatch in swatches {
             swatch.isSelectedSwatch = swatch.color == current
         }
@@ -394,10 +435,10 @@ public final class GetInfoWindowController: NSWindowController {
     private func applyLabelColor(_ color: LabelColor) {
         do {
             try fileItem.setLabelColor(color)
+            updateSwatchSelection(color)
         } catch {
             NSLog("AquaFinder: setLabelColor failed: \(error)")
         }
-        updateSwatchSelection()
     }
 
     @objc private func toggleGeneralSection() {
@@ -425,7 +466,9 @@ public final class GetInfoWindowController: NSWindowController {
         var values = URLResourceValues()
         values.hasHiddenExtension = hideExtensionCheckbox.state == .on
         try? url.setResourceValues(values)
-        iconView.image = IconCache.icon(for: fileItem.url)
+        IconCache.icon(for: fileItem.url) { [weak self] image in
+            self?.iconView.image = image
+        }
     }
 
     @objc private func changeAllApplications() {
@@ -438,9 +481,10 @@ public final class GetInfoWindowController: NSWindowController {
     }
 
     @objc private func permissionChanged(_ sender: NSPopUpButton) {
-        guard let selected = SimplePermission(rawValue: sender.indexOfSelectedItem) else { return }
-        let (_, _, currentMode) = loadPermissions()
-        let bits = selected.bits(isDirectory: fileItem.isBrowsable)
+        guard let selected = SimplePermission(rawValue: sender.indexOfSelectedItem),
+              let snapshot else { return }
+        let currentMode = snapshot.mode
+        let bits = selected.bits(isDirectory: snapshot.isBrowsable)
         var newMode = currentMode
         switch sender.tag {
         case 0: newMode = (currentMode & ~(0o7 << 6)) | (bits << 6)
@@ -448,7 +492,9 @@ public final class GetInfoWindowController: NSWindowController {
         case 2: newMode = (currentMode & ~0o7) | bits
         default: return
         }
-        try? FileManager.default.setAttributes([.posixPermissions: newMode], ofItemAtPath: fileItem.url.path)
+        if (try? FileManager.default.setAttributes([.posixPermissions: newMode], ofItemAtPath: fileItem.url.path)) != nil {
+            self.snapshot?.mode = newMode
+        }
     }
 }
 
@@ -456,14 +502,83 @@ extension GetInfoWindowController: NSTextFieldDelegate {
     public func controlTextDidEndEditing(_ obj: Notification) {
         guard let textField = obj.object as? NSTextField, textField === nameExtField else { return }
         let newName = textField.stringValue
-        guard newName != fileItem.name else { return }
+        let currentName = snapshot?.name ?? fileItem.url.lastPathComponent
+        guard newName != currentName else { return }
         guard let destination = try? FileOperations.rename(fileItem.url, to: newName) else {
-            textField.stringValue = fileItem.name
+            textField.stringValue = currentName
             return
         }
         fileItem = FileItem(url: destination)
-        window?.title = String(format: NSLocalizedString("%@ Info", comment: "Get Info パネルのタイトル（%@=ファイル名）"), fileItem.name)
-        populate()
+        reload()
+    }
+}
+
+/// 情報ウインドウに表示する値をまとめたもの。ファイルシステムへのアクセスは
+/// すべて load(_:) の中（バックグラウンドスレッド）で済ませ、メインスレッドでは
+/// 出来上がった値を並べるだけにする。
+private struct InfoSnapshot {
+    var name: String
+    var kind: String?
+    var isBrowsable: Bool
+    var isPackage: Bool
+    var fileSize: Int?
+    var created: Date?
+    var modified: Date?
+    var lastOpened: Date?
+    var hidesExtension: Bool
+    var labelColor: LabelColor
+    var openWithApps: [(url: URL, name: String)]
+    var defaultApp: URL?
+    var ownerName: String
+    var groupName: String
+    var mode: Int
+
+    static func load(_ url: URL) -> InfoSnapshot {
+        // 1回の問い合わせでまとめて取る（NAS では往復の回数がそのまま待ち時間になる）
+        let keys: Set<URLResourceKey> = [
+            .localizedNameKey, .localizedTypeDescriptionKey, .isDirectoryKey, .isPackageKey,
+            .fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentAccessDateKey,
+            .hasHiddenExtensionKey,
+        ]
+        let values = try? url.resourceValues(forKeys: keys)
+        let isDirectory = values?.isDirectory ?? false
+        let isPackage = values?.isPackage ?? false
+        let isBrowsable = isDirectory && !isPackage
+
+        // 普通のフォルダでは「このアプリケーションで開く」を出さないので、問い合わせ自体を省く
+        var apps: [(url: URL, name: String)] = []
+        var defaultApp: URL?
+        if !isBrowsable {
+            let candidates = (LSCopyApplicationURLsForURL(url as CFURL, .all)?.takeRetainedValue() as? [URL]) ?? []
+            apps = candidates
+                .map { appURL in
+                    let name = (try? appURL.resourceValues(forKeys: [.localizedNameKey]))?.localizedName
+                        ?? appURL.deletingPathExtension().lastPathComponent
+                    return (url: appURL, name: name)
+                }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            defaultApp = NSWorkspace.shared.urlForApplication(toOpen: url)
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+
+        return InfoSnapshot(
+            name: values?.localizedName ?? url.lastPathComponent,
+            kind: values?.localizedTypeDescription,
+            isBrowsable: isBrowsable,
+            isPackage: isPackage,
+            fileSize: values?.fileSize,
+            created: values?.creationDate,
+            modified: values?.contentModificationDate,
+            lastOpened: values?.contentAccessDate,
+            hidesExtension: values?.hasHiddenExtension ?? false,
+            labelColor: FileItem(url: url).labelColor,
+            openWithApps: apps,
+            defaultApp: defaultApp,
+            ownerName: attrs?[.ownerAccountName] as? String ?? "",
+            groupName: attrs?[.groupOwnerAccountName] as? String ?? "",
+            mode: (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        )
     }
 }
 
