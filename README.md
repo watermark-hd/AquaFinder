@@ -24,6 +24,10 @@ Mac OS X 10.4〜10.6（Tiger〜Snow Leopard）時代のFinderの雰囲気を再�
 - **macOS 10.15 (Catalina) 以降**
 - Apple Silicon（M1以降）・Intel Mac の両方に対応（Universal Binary）
 
+### 古いMac（Tiger / Leopard / Snow Leopard、PowerPC）で使う場合
+
+Objective-C で書き直した **[AquaFinder Legacy](https://github.com/watermark-hd/AquaFinder-Legacy)** をお使いください。Mac OS X 10.4 Tiger 以降の PowerPC・Intel Mac でビルドして動かせます（現行の macOS でも動きます）。実機の iBook G4（Mac OS X 10.4.11 Tiger）でテストしています。
+
 ### インストール方法
 
 1. [Releases](../../releases) から最新の `AquaFinder.dmg` をダウンロード（上部の緑の「Code」ボタンはソースコードのみなので、そちらではありません）
@@ -70,6 +74,10 @@ A personal recreation of the classic Mac OS X Finder from the Tiger–Snow Leopa
 
 - **macOS 10.15 (Catalina) or later**
 - Universal Binary — runs natively on both Apple Silicon and Intel Macs
+
+### For older Macs (Tiger / Leopard / Snow Leopard, PowerPC)
+
+Use **[AquaFinder Legacy](https://github.com/watermark-hd/AquaFinder-Legacy)**, the Objective-C version. It builds and runs on PowerPC and Intel Macs with Mac OS X 10.4 Tiger or later (and on current macOS too). It is tested on a real iBook G4 with Mac OS X 10.4.11 Tiger.
 
 ### Installation
 
